@@ -3,7 +3,7 @@ import sqlite3
 from datetime import datetime, date, timedelta
 
 from lib.fetch_rates import is_sdge_holiday, holiday_name
-from lib.settings import get_setting, _load_tou_periods
+from lib.settings import get_setting, _load_tou_periods, schedule_label
 
 _RULE_REQUIRED_FIELDS = ('name', 'days', 'months', 'hour', 'minute')
 
@@ -149,7 +149,7 @@ def _validate_rule_body(body):
 
 
 def _analyze_rules(rules, rates, holidays, tou_periods=None):
-    """Deterministic analysis of Powerwall rules against EV-TOU-2 rate schedule."""
+    """Deterministic analysis of Powerwall rules against the SDG&E TOU rate schedule."""
     insights = []
     now = datetime.now()
     today = now.date()
@@ -248,7 +248,7 @@ def _analyze_rules(rules, rates, holidays, tou_periods=None):
                 'severity': 'suggestion',
                 'title':  f'Weekday daytime super off-peak window ({day_sop_start}–{day_sop_end}) not utilized',
                 'detail': (
-                    f'EV-TOU-2 has a daytime super off-peak window {day_sop_start}–{day_sop_end} on weekdays year-round '
+                    f'{schedule_label()} has a daytime super off-peak window {day_sop_start}–{day_sop_end} on weekdays year-round '
                     f'(${sop_winter:.3f}/kWh winter, ${sop_summer:.3f}/kWh summer). '
                     f'Switching to Time-Based Control means the home draws from the grid at the cheapest rate '
                     f'while solar (if available) charges the battery instead of exporting at the low super off-peak credit rate.'
@@ -370,10 +370,10 @@ def _analyze_rules(rules, rates, holidays, tou_periods=None):
             'title':  'TOU schedule not verified in 6+ months',
             'detail': (
                 'The on-peak, off-peak, and super off-peak time windows are configured '
-                'based on SDG&E EV-TOU-2 tariff Sheet 3. SDG&E occasionally adjusts these '
+                f'based on SDG&E {schedule_label()} tariff. SDG&E occasionally adjusts these '
                 'hours. Last verified: ' + (last_verified or 'never') + '.'
             ),
-            'action': 'Check SDG&E EV-TOU-2 tariff schedule and update tou_periods_last_verified in Settings.',
+            'action': f'Check SDG&E {schedule_label()} tariff schedule and update tou_periods_last_verified in Settings.',
         })
 
     return insights

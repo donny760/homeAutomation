@@ -1,5 +1,5 @@
 """
-SDG&E EV-TOU-2 rate fetching + TOU period classification.
+SDG&E EV-TOU-2 / EV-TOU-5 rate fetching + TOU period classification.
 Run on startup (auto-refreshes if stale) or manually: py fetch_rates.py
 """
 import io
@@ -19,6 +19,22 @@ HOLIDAYS_PATH = os.path.join(BASE_DIR, 'holidays.json')
 _RATE_KEYS = ('summer_on_peak', 'summer_off_peak', 'summer_super_off_peak',
               'winter_on_peak', 'winter_off_peak', 'winter_super_off_peak',
               'base_services_charge_per_day')
+
+# The historical default setting. 'EV-TOU' is the link-text search term that
+# finds the combined "Schedule EV-TOU and EV-TOU-2" PDF, whose EV-TOU-2 section
+# is the one this account was on. Any other value names its own schedule.
+DEFAULT_SCHEDULE = 'EV-TOU'
+
+
+def _schedule_section(schedule_name: str) -> str:
+    """PDF section heading (after 'SCHEDULE ') for a schedule setting."""
+    name = (schedule_name or DEFAULT_SCHEDULE).strip()
+    return 'EV-TOU-2' if name.upper() == DEFAULT_SCHEDULE else name
+
+
+def _panel_key(schedule_name: str) -> str:
+    """Accordion panel title on the rates page: 'EV-TOU-5' -> 'EV-TOU5'."""
+    return re.sub(r'-(\d+)$', r'\1', _schedule_section(schedule_name))
 
 
 def _atomic_write_json(path, data):
@@ -196,14 +212,14 @@ def _parse_time_str(s: str) -> int:
     return hour
 
 
-def _parse_ev_tou2_tou_periods(html: str) -> dict | None:
-    """Parse EV-TOU-2 TOU windows from the SDG&E total-electric-rates page HTML.
+def _parse_ev_tou2_tou_periods(html: str, schedule_name: str = DEFAULT_SCHEDULE) -> dict | None:
+    """Parse a schedule's TOU windows from the SDG&E total-electric-rates page HTML.
 
     Returns our standard tou_periods dict, or None if the panel can't be found/parsed.
     Never raises — rate fetch must succeed regardless of TOU parse outcome.
     """
     try:
-        idx = html.find('EV-TOU2')
+        idx = html.find(_panel_key(schedule_name))
         if idx < 0:
             return None
         panel_start = html.find('panel-collapse', idx)
@@ -226,7 +242,7 @@ def _parse_ev_tou2_tou_periods(html: str) -> dict | None:
                 name = re.sub(r'<[^>]+>', '', cells[0]).strip().lower()
                 if 'peak' not in name:
                     continue
-                # Use summer column (cells[1]); summer == winter for EV-TOU-2
+                # Use summer column (cells[1]); summer == winter for EV-TOU-2/-5
                 raw = re.sub(r'<br\s*/?>', '\n', cells[1], flags=re.IGNORECASE)
                 raw = re.sub(r'<[^>]+>', '', raw)
                 raw = re.sub(r'&[a-z]+;', ' ', raw)
@@ -310,7 +326,15 @@ def _discover_current_pdf(page_url: str, schedule_name: str = 'EV-TOU') -> tuple
         r'<a[^>]+href="([^"]+\.pdf)"[^>]*>([^<]*' + re.escape(schedule_name) + r'[^<]*)</a>',
         re.IGNORECASE
     )
-    matches = pattern.findall(html)
+    # Keep only labels naming exactly this schedule. A substring match would let
+    # 'EV-TOU-5' pick up 'EV-TOU-5 CARE', 'EV-TOU-5 MB' or 'EV-TOU-5-P' — the
+    # name must end the label or be followed by 'and'/'&' ('Schedule EV-TOU and
+    # EV-TOU-2', which is how the default 'EV-TOU' setting finds its PDF).
+    exact = re.compile(
+        re.escape(schedule_name) + r'(?![\w-])(?=\s*$|\s+(?:and|&amp;|&)\s)',
+        re.IGNORECASE
+    )
+    matches = [(u, l) for u, l in pattern.findall(html) if exact.search(l.strip())]
     if not matches:
         raise ValueError(f'No PDF links found for schedule "{schedule_name}" at {page_url}')
 
@@ -346,18 +370,26 @@ def _discover_current_pdf(page_url: str, schedule_name: str = 'EV-TOU') -> tuple
     return current_url, eff_date, current_label, html
 
 
-def _parse_ev_tou2_pdf(pdf_content: bytes) -> dict:
-    """Extract EV-TOU-2 rates from PDF content. Returns rate dict."""
+def _parse_ev_tou2_pdf(pdf_content: bytes, schedule_name: str = DEFAULT_SCHEDULE) -> dict:
+    """Extract a schedule's rates from its total-rates PDF. Returns rate dict.
+
+    EV-TOU-2 and EV-TOU-5 PDFs share one layout (verified on the 8/1/26
+    tables): a 'SCHEDULE <name>' heading, Summer/Winter rows whose last
+    number is the total rate, then the Base Services Charge ($/Day) line.
+    """
     with pdfplumber.open(io.BytesIO(pdf_content)) as pdf:
         text = pdf.pages[0].extract_text()
 
+    section = _schedule_section(schedule_name)
+    # Exact heading: 'SCHEDULE EV-TOU' must not match 'SCHEDULE EV-TOU-2'.
+    heading = re.compile(r'^SCHEDULE ' + re.escape(section) + r'(?![\w-])')
     lines = text.split('\n')
     ev_tou2_start = next(
-        (i for i, l in enumerate(lines) if 'SCHEDULE EV-TOU-2' in l),
+        (i for i, l in enumerate(lines) if heading.match(l.strip())),
         None
     )
     if ev_tou2_start is None:
-        raise ValueError('Could not find SCHEDULE EV-TOU-2 section in PDF')
+        raise ValueError(f'Could not find SCHEDULE {section} section in PDF')
 
     rates = {}
     season = None
@@ -382,27 +414,44 @@ def _parse_ev_tou2_pdf(pdf_content: bytes) -> dict:
 
 
 def fetch_ev_tou2_rates(page_url: str = None, schedule_name: str = None,
-                        db_path: str = None) -> dict:
-    """Scrape SDG&E rates page, find current EV-TOU-2 PDF, parse, store.
+                        db_path: str = None, schedule_since: str = None) -> dict:
+    """Scrape SDG&E rates page, find the schedule's current PDF, parse, store.
 
     Args:
         page_url: URL of the SDG&E rates listing page (default from settings or hardcoded)
-        schedule_name: Schedule name to search for (default 'EV-TOU')
+        schedule_name: Schedule name to search for (default 'EV-TOU' = EV-TOU-2)
         db_path: Path to SQLite database for storing rate_history
+        schedule_since: ISO date the account moved onto this schedule
+            (`rate_schedule_since` setting). The stored row's effective date is
+            the later of this and the PDF's own date, so switching plans never
+            reprices days billed under the previous one.
     """
     if page_url is None:
         page_url = 'https://www.sdge.com/total-electric-rates'
     if schedule_name is None:
-        schedule_name = 'EV-TOU'
+        schedule_name = DEFAULT_SCHEDULE
+    schedule_since = (schedule_since or '').strip()
+    if schedule_since:
+        try:
+            date.fromisoformat(schedule_since)
+        except ValueError:
+            raise ValueError(f'Schedule start date "{schedule_since}" is not YYYY-MM-DD')
+    elif schedule_name.strip().upper() != DEFAULT_SCHEDULE:
+        # Without a start date the row would be dated from the PDF label (e.g.
+        # 8/1/26), retroactively repricing months billed under the old plan.
+        raise ValueError(f'Schedule "{schedule_name}" needs a Schedule start date '
+                         '(Settings > SDG&E Rates) before rates can be stored')
 
     # Step 1: Discover the current PDF URL (also returns the page HTML for TOU parsing)
     pdf_url, eff_date, label, page_html = _discover_current_pdf(page_url, schedule_name)
     print(f'Rates: found "{label}" -> {pdf_url}')
+    if schedule_since and schedule_since > eff_date:
+        eff_date = schedule_since
 
     # Step 2: Download and parse the PDF
     r = requests.get(pdf_url, timeout=30)
     r.raise_for_status()
-    rates = _parse_ev_tou2_pdf(r.content)
+    rates = _parse_ev_tou2_pdf(r.content, schedule_name)
 
     if len(rates) < 6:
         raise ValueError(f'Incomplete rates parsed from PDF: {rates}')
@@ -482,7 +531,7 @@ def fetch_ev_tou2_rates(page_url: str = None, schedule_name: str = None,
                         rates['_changes'].append(f'{k}: {prev[i]}→{new_v}')
 
             # Step 4b: Check TOU periods against what the website currently shows
-            parsed_tou = _parse_ev_tou2_tou_periods(page_html)
+            parsed_tou = _parse_ev_tou2_tou_periods(page_html, schedule_name)
             if parsed_tou:
                 stored_row = conn.execute(
                     "SELECT value FROM settings WHERE key='tou_periods'"

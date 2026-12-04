@@ -8,7 +8,7 @@ from datetime import datetime, date, timedelta
 import requests as _requests
 
 from lib.state import DB_PATH, _live, _lock
-from lib.settings import get_setting, get_setting_int, get_setting_bool, _load_tou_periods
+from lib.settings import get_setting, get_setting_int, get_setting_bool, _load_tou_periods, schedule_label
 from lib.fetch_rates import load_rates, tou_period, SDGE_HOLIDAYS, holiday_name, is_sdge_holiday
 from lib.costs import _load_rate_history, _rate_for_date
 from lib.rule_helpers import _load_all_rules, _fmt_hour, _analyze_rules
@@ -37,6 +37,7 @@ def _gemini_system_prompt(tou_periods=None):
     hol_on = _wh.get('on_peak', [[16, 21]])
     hol_on_start = _fmt_hour(min(s for s, _ in hol_on))
     hol_on_end   = _fmt_hour(max(e for _, e in hol_on))
+    plan = schedule_label()
 
     return f"""\
 You are an energy optimization advisor for a specific home in San Diego, CA.
@@ -45,7 +46,7 @@ You are an energy optimization advisor for a specific home in San Diego, CA.
 - 3× Tesla Powerwall 2 (40.5 kWh total usable capacity, ~90% round-trip efficiency)
 - Rooftop solar — production varies seasonally (summer months have longer daylight
   and higher production than winter months)
-- SDG&E EV-TOU-2 rate plan — use the EXACT rate values from the rates object in
+- SDG&E {plan} rate plan — use the EXACT rate values from the rates object in
   the provided data, never guess or use generic values
 - Annual true-up in January
 - IMPORTANT: SDG&E does NOT pay out excess true-up credits at a meaningful rate.
@@ -79,7 +80,7 @@ You are an energy optimization advisor for a specific home in San Diego, CA.
 Use the exact summer_on_peak, summer_off_peak, summer_super_off_peak, winter_on_peak,
 winter_off_peak, winter_super_off_peak values from the rates object provided.
 
-Key EV-TOU-2 nuances:
+Key {plan} nuances:
 - On-peak ({on_start}–{on_end}) applies EVERY day including weekends and holidays — no exemptions
 - Weekday super off-peak: midnight–{wd_sop_night_end} and {wd_day_start}–{wd_day_end} year-round
 - Holidays follow weekend schedule: super off-peak midnight–{hol_sop_end}, on-peak {hol_on_start}–{hol_on_end}, off-peak fills the remaining hours

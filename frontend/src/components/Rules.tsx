@@ -56,6 +56,7 @@ interface RateData {
   updated?: string;
   holidays?: string[];
   tou_periods?: any;
+  schedule_label?: string;
 }
 
 interface RulesProps {
@@ -510,7 +511,7 @@ export default function Rules({ isActive }: RulesProps) {
           <div style={{ display: 'flex', gap: 16, alignItems: 'flex-start' }}>
             <div style={{ flex: '1 1 0', minWidth: 0 }}>
               <div className="rate-card-header">
-                <span className="rate-card-title">SDG&amp;E EV-TOU-2</span>
+                <span className="rate-card-title">SDG&amp;E {rates?.schedule_label || 'EV-TOU-2'}</span>
                 <span className="rate-now-badge" style={{ color: accentColor }}>
                   NOW: {periodLabels[period] || '\u2014'}
                 </span>

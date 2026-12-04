@@ -5,6 +5,7 @@ import time
 
 import lib.state as state
 from lib.db import connect
+from lib.fetch_rates import _schedule_section
 
 
 _SETTINGS_DEFAULTS = {
@@ -28,6 +29,10 @@ _SETTINGS_DEFAULTS = {
     'refresh_start_date':          '',
     'rates_page_url':              'https://www.sdge.com/total-electric-rates',
     'rate_schedule_name':          'EV-TOU',
+    # ISO date the account moved onto rate_schedule_name. Rate rows are dated no
+    # earlier than this, so a plan switch can't reprice days billed under the
+    # old plan. Required for any schedule other than the default.
+    'rate_schedule_since':         '',
     'tou_periods':                 json.dumps({
         'weekday': {
             'on_peak':        [[16, 21]],
@@ -46,6 +51,7 @@ _SETTINGS_DEFAULTS = {
     'wan_state':                   '',   # committed WAN state: primary/backup/down
     'wan_state_since':             '',   # epoch seconds that state began
     'wan_last_poll_ts':            '',   # WAN monitor heartbeat (proves we were watching)
+    'pool_gateway_addr':           '',   # ScreenLogic gateway ip:port from last discovery (lib/pool.py)
     'fe_poll_interval':            '10000',
     'fe_chart_interval':           '60000',
     'fe_weather_interval':         '600000',
@@ -80,10 +86,6 @@ _SETTINGS_DEFAULTS = {
     'pool_control_enabled':        '0',
     'tuya_enabled':                '0',
     'tuya_poll_interval':          '15',
-    'tuya_api_key':                '',
-    'tuya_api_secret':             '',
-    'tuya_region':                 'us',
-    'tuya_cloud_poll_interval':    '300',
     'network_enabled':             '0',
     'network_poll_interval':       '60',
     'network_router_url':          '',
@@ -245,3 +247,12 @@ def _load_tou_periods() -> dict:
         except (json.JSONDecodeError, TypeError):
             pass
     return None
+
+
+def schedule_label() -> str:
+    """Display name of the current SDG&E rate schedule ('EV-TOU-2', 'EV-TOU-5').
+
+    The default 'EV-TOU' setting is a link-search term that resolves to the
+    EV-TOU-2 section, so it is shown as EV-TOU-2.
+    """
+    return _schedule_section(get_setting('rate_schedule_name', 'EV-TOU'))

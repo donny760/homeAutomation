@@ -30,7 +30,7 @@ from lib import solar_hold
 import lib.kasa as kasa
 from lib.kasa import _kasa_refresh_devices, _kasa_poll_state
 import lib.tuya as tuya
-from lib.tuya import _tuya_refresh_devices, _tuya_poll_state, _tuya_cloud_poll_sensors
+from lib.tuya import _tuya_refresh_devices, _tuya_poll_state
 
 PW_EMAIL      = 'don@nsdsolutions.com'
 POLL_INTERVAL = 10   # seconds between pypowerwall polls
@@ -269,7 +269,6 @@ def poller() -> None:
     last_pool_poll = 0
     last_kasa_poll = 0
     last_tuya_poll       = 0
-    last_tuya_cloud_poll = 0
 
     while True:
         poll_interval = get_setting_int('powerwall_poll_interval', POLL_INTERVAL)
@@ -455,7 +454,8 @@ def poller() -> None:
                     schedule = get_setting('rate_schedule_name', 'EV-TOU')
                     new_rates = fetch_ev_tou2_rates(page_url=page_url,
                                                     schedule_name=schedule,
-                                                    db_path=DB_PATH)
+                                                    db_path=DB_PATH,
+                                                    schedule_since=get_setting('rate_schedule_since', ''))
                     # Changes are detected against rate_history inside the fetch,
                     # so a failed/clobbered rates.json can't re-report the same
                     # change on every poll (it did, 5x on 2026-06-01).
@@ -558,16 +558,6 @@ def poller() -> None:
                     except Exception as exc:
                         _log_system_error('tuya', 'State poll error', str(exc))
                 last_tuya_poll = now
-
-            # Tuya cloud polling for battery sensors (wsdcg)
-            tuya_cloud_interval = get_setting_int('tuya_cloud_poll_interval', 300)
-            if now - last_tuya_cloud_poll >= tuya_cloud_interval:
-                if get_setting_bool('tuya_enabled', False):
-                    try:
-                        _tuya_cloud_poll_sensors()
-                    except Exception as exc:
-                        _log_system_error('tuya', 'Cloud poll error', str(exc))
-                    last_tuya_cloud_poll = now
 
         except Exception as exc:
             # Throttled: this fires every poll_interval (10s) while a failure

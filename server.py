@@ -38,6 +38,7 @@ from lib.settings import (
     _SETTINGS_DEFAULTS, _seed_settings, load_settings,
     get_setting, get_setting_int, get_setting_bool, _load_tou_periods,
     invalidate_settings_cache, set_setting, mask_settings, unmask_update,
+    schedule_label,
 )
 from lib.events import (
     _log_system_error, _log_success, _switches_log_event,
@@ -928,6 +929,7 @@ def api_rates():
     data = load_rates() or {}
     data['holidays'] = sorted(d.isoformat() for d in SDGE_HOLIDAYS)
     data['tou_periods'] = _load_tou_periods()
+    data['schedule_label'] = schedule_label()
     return jsonify(data)
 
 
@@ -940,7 +942,8 @@ def api_rates_refresh():
             page_url=get_setting('rates_page_url',
                                  'https://www.sdge.com/total-electric-rates'),
             schedule_name=get_setting('rate_schedule_name', 'EV-TOU'),
-            db_path=DB_PATH)
+            db_path=DB_PATH,
+            schedule_since=get_setting('rate_schedule_since', ''))
         changes = rates.get('_changes') or []
         eff = rates.get('effective_date')
         if changes:
@@ -1877,6 +1880,9 @@ def api_settings():
             'intervals': [
                 {'key': 'rates_page_url', 'label': 'Rates page URL', 'unit': 'url'},
                 {'key': 'rate_schedule_name', 'label': 'Schedule name', 'unit': 'text'},
+                # Changing it moves the plan's first rate row (see
+                # _record_schedule_since_change); blank is only valid for EV-TOU.
+                {'key': 'rate_schedule_since', 'label': 'Schedule start date (YYYY-MM-DD)', 'unit': 'text'},
                 # Not a settings-table key — this edits the current rate_history
                 # row. 'text' (not a number unit) because both numeric render
                 # branches hardcode min=1 with no step, which rejects 0.79343.
@@ -2066,6 +2072,49 @@ def _record_base_charge_change(conn, raw):
     return (latest[0], latest[1] or 0, val), None
 
 
+def _record_schedule_since_change(conn, old, raw):
+    """Move the plan's first rate_history row when its start date is edited.
+
+    fetch_ev_tou2_rates dates a new plan's row at rate_schedule_since, so the
+    row sitting at the old start date *is* that plan's first period. Moving
+    the date without moving the row would leave the old day priced under the
+    new plan, and the next fetch would write an identical row at the new date
+    — no detected change, no cost rebuild, so the edit would silently do
+    nothing. Blank → date (or no row yet) just stores the setting; the next
+    fetch creates the row.
+
+    Returns (new_value, move, error): move is None when no row moved, else
+    (old_date, new_date). Same rollback contract as _record_base_charge_change.
+    """
+    new = '' if raw is None else str(raw).strip()
+    old = (old or '').strip()
+    if new:
+        try:
+            date.fromisoformat(new)
+        except ValueError:
+            return new, None, 'Schedule start date must be YYYY-MM-DD (e.g. 2026-11-18).'
+    if new == old or not old or not new:
+        return new, None, None
+    if not conn.execute('SELECT 1 FROM rate_history WHERE effective_date = ?',
+                        (old,)).fetchone():
+        return new, None, None
+    lo, hi = min(old, new), max(old, new)
+    # Any other period starting inside the span would end up on the wrong side
+    # of the moved row (e.g. an SDG&E 12/1 rate change when moving to 12/5).
+    clash = conn.execute(
+        'SELECT effective_date FROM rate_history '
+        'WHERE effective_date > ? AND effective_date <= ? AND effective_date != ? '
+        'ORDER BY effective_date LIMIT 1',
+        (lo, hi, old)
+    ).fetchone()
+    if clash:
+        return new, None, (f'Another rate period starts on {clash[0]}, between '
+                           f'{lo} and {hi} — the start date can\'t move past it.')
+    conn.execute('UPDATE rate_history SET effective_date = ? WHERE effective_date = ?',
+                 (new, old))
+    return new, (old, new), None
+
+
 @app.route('/api/settings', methods=['PUT'])
 def api_settings_update():
     data = request.get_json() or {}
@@ -2073,10 +2122,23 @@ def api_settings_update():
     tou_changed = False
     bsc_error = None
     bsc_change = None
+    since_error = None
+    since_move = None
     current = load_settings()
     with connect() as c:
         if 'tou_periods' in data and 'tou_periods' in valid_keys:
             tou_changed = _record_tou_change(c, data['tou_periods'])
+        # Before the base charge: that edits the newest row, which may be the
+        # one this moves.
+        # A new schedule name in the same save is a new plan switch: the old
+        # plan's row stays where it is, and the next fetch dates the new one.
+        name_changed = ('rate_schedule_name' in data and
+                        str(data['rate_schedule_name']).strip() !=
+                        str(current.get('rate_schedule_name', '')).strip())
+        if 'rate_schedule_since' in data:
+            data['rate_schedule_since'], since_move, since_error = _record_schedule_since_change(
+                c, '' if name_changed else current.get('rate_schedule_since', ''),
+                data['rate_schedule_since'])
         # Deliberately absent from _SETTINGS_DEFAULTS: this one writes to
         # rate_history, and the valid_keys guard below keeps it out of the
         # settings table so there is only ever one stored copy.
@@ -2092,13 +2154,28 @@ def api_settings_update():
                     'INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)',
                     (key, str(value))
                 )
-        if bsc_error:
-            # Nothing in this request is committed if the base charge was
-            # rejected, so a bad value can't half-apply a card save.
+        # A new schedule or start date must be fetched now, not at the next
+        # monthly boundary — clearing the marker makes the poller's refresh due.
+        schedule_changed = any(
+            k in data and str(data[k]).strip() != str(current.get(k, '')).strip()
+            for k in ('rate_schedule_name', 'rate_schedule_since'))
+        if schedule_changed:
+            c.execute("INSERT OR REPLACE INTO settings (key, value) "
+                      "VALUES ('rates_last_success', '')")
+        if bsc_error or since_error:
+            # Nothing in this request is committed if a value was rejected, so
+            # a bad value can't half-apply a card save.
             c.rollback()
-            return jsonify({'ok': False, 'error': bsc_error}), 400
+            return jsonify({'ok': False, 'error': bsc_error or since_error}), 400
         c.commit()
     invalidate_settings_cache()
+    if since_move:
+        old_d, new_d = since_move
+        _log_success('rates', 'schedule_start_changed',
+                     f'Rate schedule start moved {old_d} → {new_d}',
+                     detail=f'{schedule_label()} rate period re-dated via Settings')
+        # Both days change plans: repricing from the earlier one covers them.
+        mark_costs_stale(min(old_d, new_d))
     if bsc_change:
         eff, old_val, new_val = bsc_change
         _log_success('rates', 'base_charge_updated',
