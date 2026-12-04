@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -7,11 +8,20 @@ from datetime import datetime
 
 import lib.state as state
 from lib.settings import get_setting, get_setting_bool, get_setting_int, set_setting
-from lib.events import _log_system_error
+from lib.events import _log_system_error, FetchIncident
 from lib.db import connect
 
 
 POOL_POLL_INTERVAL = 30
+
+# Gateway address from the last successful discovery. screenlogicpy's discovery
+# is one UDP broadcast with a 1-second wait and no retry, so re-running it every
+# poll made a single dropped packet fail the whole poll. Persisted to the
+# pool_gateway_addr setting ("ip:port"); rediscovered only when a connect fails.
+_pool_gw: tuple = None
+POOL_DISCOVERY_TRIES = 3
+POOL_CONNECT_TIMEOUT = 10
+_pool_incident = FetchIncident('pool', 'Pool')
 
 _pool: dict          = {}
 _pool_ts: float      = 0.0
@@ -47,18 +57,11 @@ _POOL_EVENT_FIELDS = {
     'spa_light_on':    ('spa_light_changed',     'Spa light'),
     'waterfall_on':    ('waterfall_changed',     'Waterfall'),
     'spillway_on':     ('spillway_changed',      'Spillway'),
-    # Speed-override circuits, added 2026-08. Fields and event types are keyed by
-    # circuit id, not by function: the panel name is user-mutable (510 was called
-    # 'Feature 1' until 2026-08-15) and the preset RPM can be re-programmed, but
-    # the circuit number is a hardware slot. The legacy ten keep their semantic
-    # names — those event_types are persisted history that _recalc_pool_target
-    # matches on and must never change.
-    'circuit_510_on':  ('circuit_510_changed',   'Edge Prime'),
-    'circuit_511_on':  ('circuit_511_changed',   'Pool 2150'),
-    'circuit_512_on':  ('circuit_512_changed',   'Pool 2700'),
 }
 
-POOL_CIRCUITS = [
+# The legacy nine keep their semantic field/event names — those event_types are
+# persisted history that _recalc_pool_target matches on and must never change.
+_POOL_FIXED_CIRCUITS = [
     ('500', 500, 'Spa',         'spa_circuit_on'),
     ('501', 501, 'Pool Light',  'pool_light_on'),
     ('502', 502, 'Water Light', 'water_light_on'),
@@ -68,15 +71,57 @@ POOL_CIRCUITS = [
     ('506', 506, 'Edge Pump',   'edge_pump_on'),
     ('507', 507, 'Spillway',    'spillway_on'),
     ('508', 508, 'Cleaner',     'cleaner_on'),
-    ('510', 510, 'Edge Prime',  'circuit_510_on'),
-    ('511', 511, 'Pool 2150',   'circuit_511_on'),
-    ('512', 512, 'Pool 2700',   'circuit_512_on'),
 ]
-POOL_EXT_TO_FIELD = {ext: field for ext, _, _, field in POOL_CIRCUITS}
+_POOL_FIXED_IDS = {ext for ext, _, _, _ in _POOL_FIXED_CIRCUITS}
 
-# Circuits 513-517 ('Feature 4'-'Feature 8') and 519 ('AuxEx') exist on the panel
-# but have no pump preset assigned, so they are deliberately not tracked — they
-# would be tiles that toggle nothing.
+# Every other circuit is tracked iff the panel assigns it a pump-speed preset
+# (read from the gateway each poll into _pool_presets). Unassigned slots such as
+# 'Feature 4'-'Feature 8' and 'AuxEx' toggle nothing, so they get no tile. These
+# are keyed by circuit id, never name: the panel name is user-mutable (510 was
+# 'Feature 1' until 2026-08-15) but the circuit number is a hardware slot. Field
+# circuit_<id>_on, event_type circuit_<id>_changed — the names 510-512 have used
+# since 2026-08, so their history carries over.
+_DYN_EVENT_RE = re.compile(r'^circuit_(\d+)_changed$')
+
+
+def _dyn_circuit_ids(presets: dict = None) -> list:
+    presets = _pool_presets if presets is None else presets
+    ids = []
+    for ext in presets:
+        if ext in _POOL_FIXED_IDS:
+            continue
+        try:
+            ids.append(int(ext))
+        except (TypeError, ValueError):
+            pass
+    return [str(i) for i in sorted(ids)]
+
+
+def pool_tracked_circuits(presets: dict = None) -> list:
+    """[(ext_id, circuit_id, fallback_name, field)] for every tracked circuit."""
+    return _POOL_FIXED_CIRCUITS + [
+        (ext, int(ext), f'Circuit {ext}', f'circuit_{ext}_on')
+        for ext in _dyn_circuit_ids(presets)
+    ]
+
+
+def pool_field_for(ext_id: str):
+    """State field for a tracked circuit, or None if it isn't tracked."""
+    for ext, _cid, _name, field in pool_tracked_circuits():
+        if ext == ext_id:
+            return field
+    return None
+
+
+def _pool_event_fields() -> dict:
+    """_POOL_EVENT_FIELDS plus one entry per preset circuit, labelled with its
+    current panel name."""
+    names = _pool_panel_names()
+    out = dict(_POOL_EVENT_FIELDS)
+    for ext in _dyn_circuit_ids():
+        out[f'circuit_{ext}_on'] = (f'circuit_{ext}_changed',
+                                    names.get(ext) or f'Circuit {ext}')
+    return out
 
 # ── Gallon reconstruction: event_type maps. APPEND-ONLY, FOREVER. ──────────────
 # These are read against event_log rows going back months; changing a key orphans
@@ -101,16 +146,69 @@ POOL_SPEED_EVENT_TYPES = {
 }
 
 
-async def _pool_fetch_async() -> dict:
+def _load_gateway_addr():
+    raw = (get_setting('pool_gateway_addr', '') or '').strip()
+    if not raw:
+        return None
+    ip, _, port = raw.rpartition(':')
+    try:
+        return (ip, int(port)) if ip else (raw, 80)
+    except ValueError:
+        return None
+
+
+async def _pool_try_connect(addr):
     from screenlogicpy import ScreenLogicGateway
+    gateway = ScreenLogicGateway()
+    try:
+        ok = await asyncio.wait_for(
+            gateway.async_connect(ip=addr[0], port=addr[1]), POOL_CONNECT_TIMEOUT)
+    except Exception:
+        ok = False
+    if ok and gateway.is_connected:
+        return gateway
+    try:
+        await gateway.async_disconnect()
+    except Exception:
+        pass
+    return None
+
+
+async def _pool_connect():
+    """Connect to the remembered gateway; rediscover only if that fails."""
+    global _pool_gw
     from screenlogicpy.discovery import async_discover
 
-    gateways = await async_discover()
+    if _pool_gw is None:
+        _pool_gw = _load_gateway_addr()
+    if _pool_gw:
+        gateway = await _pool_try_connect(_pool_gw)
+        if gateway:
+            return gateway
+
+    gateways = []
+    for _ in range(POOL_DISCOVERY_TRIES):
+        gateways = await async_discover()
+        if gateways:
+            break
     if not gateways:
         raise RuntimeError('No ScreenLogic gateway found via UDP discovery')
-    gw      = gateways[0]
-    gateway = ScreenLogicGateway()
-    await gateway.async_connect(ip=gw['ip'], port=gw.get('port', 80))
+    gw   = gateways[0]
+    addr = (gw['ip'], int(gw.get('port') or 80))
+    gateway = await _pool_try_connect(addr)
+    if not gateway:
+        raise RuntimeError(f'ScreenLogic gateway at {addr[0]}:{addr[1]} refused connection')
+    if addr != _pool_gw:
+        _pool_gw = addr
+        try:
+            set_setting('pool_gateway_addr', f'{addr[0]}:{addr[1]}')
+        except Exception as exc:
+            _log_system_error('pool', 'Pool gateway address save error', str(exc))
+    return gateway
+
+
+async def _pool_fetch_async() -> dict:
+    gateway = await _pool_connect()
     try:
         await gateway.async_update()
         data = gateway.get_data()
@@ -170,12 +268,6 @@ async def _pool_fetch_async() -> dict:
             if isinstance(nm, str) and nm.strip():
                 names[str(cid)] = nm.strip()
 
-        for ext_id, cid, _factory, field in POOL_CIRCUITS:
-            cd = _key(circuit, cid, str(cid))
-            # None (not False) when the circuit is absent from this payload — a
-            # missing circuit must read as 'unknown', never as a confident 'off'.
-            circuit_states[field] = bool(_nested(cd, 'value')) if cd else None
-
         # Pump preset tables: which circuit drives which RPM. Unused slots come
         # back as {device_id: 0, setpoint: 30, is_rpm: 0} — setpoint is a GPM
         # target there, not an RPM, so both guards are required.
@@ -190,6 +282,15 @@ async def _pool_fetch_async() -> dict:
                 ext = dev_to_ext.get(int(dev))
                 if ext and ext not in presets:      # first pump wins if shared
                     presets[ext] = {'pump': p_idx, 'rpm': int(sp)}
+
+        # Tracked set comes from this poll's presets (falling back to the cached
+        # ones if the preset table came back empty), so a circuit assigned a
+        # speed at the keypad is read on its very first poll.
+        for ext_id, cid, _factory, field in pool_tracked_circuits(presets or None):
+            cd = _key(circuit, cid, str(cid))
+            # None (not False) when the circuit is absent from this payload — a
+            # missing circuit must read as 'unknown', never as a confident 'off'.
+            circuit_states[field] = bool(_nested(cd, 'value')) if cd else None
 
         pool_pump_on    = bool(_nested(pump1, 'state', 'value'))
         pool_pump_watts = _nested(pump1, 'watts_now', 'value')
@@ -237,14 +338,15 @@ async def _pool_fetch_async() -> dict:
 
 def _log_pool_changes(new: dict) -> None:
     global _pool_prev, _pool_pending
+    event_fields = _pool_event_fields()
     if not _pool_prev:
-        _pool_prev = {k: new.get(k) for k in _POOL_EVENT_FIELDS}
+        _pool_prev = {k: new.get(k) for k in event_fields}
         _pool_pending = {}
         return
     now = int(time.time())
     try:
         with connect() as c:
-            for field, (event_type, label) in _POOL_EVENT_FIELDS.items():
+            for field, (event_type, label) in event_fields.items():
                 confirmed_val = _pool_prev.get(field)
                 new_val = new.get(field)
                 if confirmed_val == new_val:
@@ -377,9 +479,12 @@ def _accumulate_pool_gallons(pool: dict) -> None:
     if pool.get('pump_on') and pool_gpm:
         _pool_gallons_today += pool_gpm * elapsed_min
         _record_gpm_sample(1, pool.get('pump_rpm'), pool_gpm)
-    # 'Edge Prime' (circuit 510) runs the edge pump at 1850 rpm with circuit 506
-    # off, so gating on edge_pump_on alone would silently drop those gallons.
-    if (pool.get('edge_pump_on') or pool.get('circuit_510_on')) and edge_gpm:
+    # A preset circuit on pump 0 (e.g. 'Edge Prime') runs the edge pump with
+    # circuit 506 off, so gating on edge_pump_on alone would drop those gallons.
+    pump0_circuit_on = any(pool.get(f'circuit_{ext}_on')
+                           for ext in _dyn_circuit_ids()
+                           if (_pool_presets.get(ext) or {}).get('pump') == 0)
+    if (pool.get('edge_pump_on') or pump0_circuit_on) and edge_gpm:
         _pool_gallons_today += edge_gpm * elapsed_min
         _record_gpm_sample(0, pool.get('edge_pump_rpm'), edge_gpm)
 
@@ -428,21 +533,24 @@ def _pool_day_gallons(events, day_start, horizon_ts) -> float:
     circuits on pump 1 that approach would need pairwise-and-worse intersections,
     whereas the sweep is one pass with a max().
     """
+    speed_types = _speed_event_types({et for _ts, et, _t in events})
     segs = {et: _build_segments(events, et, day_start, horizon_ts)
-            for et in list(POOL_PUMP_EVENT_TYPES) + list(POOL_SPEED_EVENT_TYPES)}
+            for et in list(POOL_PUMP_EVENT_TYPES) + list(speed_types)}
     total = 0.0
     for pump_et, pump_idx in POOL_PUMP_EVENT_TYPES.items():
         pump_segs = segs[pump_et]
         rpm_by_ext = {ext: p['rpm'] for ext, p in _pool_presets.items()
                       if p.get('pump') == pump_idx}
         overrides = [(rpm_by_ext[ext], segs[et])
-                     for et, ext in POOL_SPEED_EVENT_TYPES.items()
+                     for et, ext in speed_types.items()
                      if ext in rpm_by_ext and segs[et]]
-        if pump_idx == 0 and '510' in rpm_by_ext:
-            # 'Edge Prime' (510) runs the edge pump with circuit 506 off, so its
-            # spans are pump-0 runtime in their own right, not just an override.
-            pump_segs = pump_segs + segs.get('circuit_510_changed', []) \
-                                  + segs.get('feature1_changed', [])
+        if pump_idx == 0:
+            # A non-fixed preset circuit on pump 0 (e.g. 'Edge Prime') runs the
+            # edge pump with circuit 506 off, so its spans are pump-0 runtime in
+            # their own right, not just an override.
+            for et, ext in speed_types.items():
+                if ext in rpm_by_ext and ext not in _POOL_FIXED_IDS:
+                    pump_segs = pump_segs + segs[et]
         pump_segs = _merge_segments(pump_segs)
         if not pump_segs:
             continue
@@ -461,6 +569,17 @@ def _pool_day_gallons(events, day_start, horizon_ts) -> float:
     return total
 
 
+def _speed_event_types(seen_types) -> dict:
+    """event_type -> ext_id: the legacy map plus every circuit_<id>_changed type
+    present in the events, so history of any preset circuit prices correctly."""
+    out = dict(POOL_SPEED_EVENT_TYPES)
+    for et in seen_types:
+        m = _DYN_EVENT_RE.match(et or '')
+        if m and et not in out:
+            out[et] = m.group(1)
+    return out
+
+
 def _recalc_pool_target() -> None:
     cutoff_ts   = int(time.time()) - 30 * 86400
     event_types = tuple(POOL_PUMP_EVENT_TYPES) + tuple(POOL_SPEED_EVENT_TYPES)
@@ -472,7 +591,8 @@ def _recalc_pool_target() -> None:
             rows = conn.execute(
                 f'''SELECT ts, event_type, title FROM event_log
                     WHERE  system = 'pool'
-                      AND  event_type IN ({placeholders})
+                      AND  (event_type IN ({placeholders})
+                            OR event_type LIKE 'circuit\\_%\\_changed' ESCAPE '\\')
                       AND  ts >= ?
                     ORDER BY ts''',
                 event_types + (cutoff_ts,)
@@ -542,6 +662,8 @@ def fetch_pool() -> dict:
     now = time.time()
     if _pool_ts and int(now) // pool_ttl == int(_pool_ts) // pool_ttl:
         return _pool
+    if _pool_incident.should_skip():
+        return _pool or {'temp_f': None, 'pump_on': None, 'spa_temp_f': None}
     try:
         _pool, meta = asyncio.run(_pool_fetch_async())
         _pool_ts    = time.time()
@@ -552,9 +674,9 @@ def fetch_pool() -> dict:
         is_weekday = datetime.today().weekday() < 5
         key = 'pool_gallons_target_weekday' if is_weekday else 'pool_gallons_target_weekend'
         _pool['gallons_target'] = get_setting_int(key, 21500)
+        _pool_incident.ok()
     except Exception as exc:
-        print(f'Pool error: {exc}')
-        _log_system_error('pool', 'Pool fetch error', str(exc))
+        _pool_incident.failed(exc)
         if not _pool:
             _pool = {'temp_f': None, 'pump_on': None, 'spa_temp_f': None}
     return _pool
@@ -562,7 +684,7 @@ def fetch_pool() -> dict:
 
 def _pool_panel_names() -> dict:
     """Panel names: live poll cache -> persisted blob -> {} (callers fall back to
-    the factory name in POOL_CIRCUITS). Never opens a gateway connection — the
+    the factory name from pool_tracked_circuits()). Never opens a gateway connection — the
     per-poll connect/disconnect churn is bad enough with one."""
     global _pool_circuit_names
     if _pool_circuit_names:
@@ -586,12 +708,18 @@ def _pool_sync_panel_meta(meta: dict) -> None:
     names   = {k: v for k, v in (meta.get('circuit_names') or {}).items() if v}
     presets = meta.get('presets') or {}
     try:
+        changed = False
         if presets and presets != _pool_presets:
             _pool_presets = presets
             set_setting('pool_cached_presets', json.dumps(presets))
+            changed = True
         if names and names != _pool_circuit_names:
             _pool_circuit_names = names
             set_setting('pool_cached_circuit_names', json.dumps(names))
+            changed = True
+        if changed:
+            # Seeds a tile the moment a circuit gains a pump preset, and follows
+            # keypad renames.
             _pool_discover_circuits()
     except Exception as exc:
         _log_system_error('pool', 'Pool panel meta sync error', str(exc))
@@ -612,7 +740,8 @@ def _pool_discover_circuits() -> int:
             "GROUP BY room ORDER BY COUNT(*) DESC LIMIT 1"
         ).fetchone()
         default_room = row[0] if row else ''   # new tiles land beside the others
-        for ext_id, _cid, factory_name, _field in POOL_CIRCUITS:
+        tracked = pool_tracked_circuits()
+        for ext_id, _cid, factory_name, _field in tracked:
             panel    = names.get(ext_id)
             existing = c.execute(
                 'SELECT id, name, source_name FROM switches_meta '
@@ -642,18 +771,11 @@ def _pool_discover_circuits() -> int:
             elif panel != source_name:
                 c.execute('UPDATE switches_meta SET source_name=? WHERE id=?',
                           (panel, rid))
-    return len(POOL_CIRCUITS)
+    return len(tracked)
 
 
 async def _pool_set_circuit_async(ext_id: str, on: bool) -> bool:
-    from screenlogicpy import ScreenLogicGateway
-    from screenlogicpy.discovery import async_discover
-    gateways = await async_discover()
-    if not gateways:
-        raise RuntimeError('No ScreenLogic gateway found via UDP discovery')
-    gw      = gateways[0]
-    gateway = ScreenLogicGateway()
-    await gateway.async_connect(ip=gw['ip'], port=gw.get('port', 80))
+    gateway = await _pool_connect()
     try:
         try:
             circuit_id = int(ext_id)
@@ -667,7 +789,7 @@ async def _pool_set_circuit_async(ext_id: str, on: bool) -> bool:
 
 def pool_set_circuit(ext_id: str, on: bool) -> bool:
     result = asyncio.run(_pool_set_circuit_async(ext_id, on))
-    field = POOL_EXT_TO_FIELD.get(ext_id)
+    field = pool_field_for(ext_id)
     if field:
         _pool[field] = on
         _pool_prev[field] = on

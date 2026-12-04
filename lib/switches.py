@@ -12,7 +12,7 @@ from lib.kasa import kasa_set, kasa_set_brightness, _kasa_refresh_devices
 from lib.tuya import tuya_set, _tuya_refresh_devices
 from lib.abode import ABODE_MODE_DISPLAY, _abode_seed_alarm_row
 from lib.nest import nest_set_thermostat, _nest_ensure_token, _nest_refresh_devices, _c_to_f
-from lib.pool import POOL_EXT_TO_FIELD, _pool_discover_circuits, pool_set_circuit
+from lib.pool import pool_field_for, _pool_discover_circuits, pool_set_circuit
 from lib.db import connect
 
 
@@ -63,7 +63,7 @@ def _get_all_switches() -> list:
             if not get_setting_bool('pool_enabled', True):
                 reachable = False
             else:
-                field = POOL_EXT_TO_FIELD.get(ext_id)
+                field = pool_field_for(ext_id)
                 if field is None:
                     # Stale row for a circuit we no longer track. Don't invent a
                     # state for it — the toggle would 409 anyway.
@@ -97,17 +97,6 @@ def _get_all_switches() -> list:
                 if info is None:
                     reachable = False
                     sw_state = None
-                elif kind == 'sensor':
-                    readings  = info.get('sensor_readings') or {}
-                    reachable = bool(readings)
-                    temp_c    = readings.get('temp_c')
-                    temp_f    = round(temp_c * 9 / 5 + 32, 1) if temp_c is not None else None
-                    detail = {
-                        'temp_f':        temp_f,
-                        'humidity':      readings.get('humidity'),
-                        'battery_state': readings.get('battery_state'),
-                        'online':        info.get('online', True),
-                    }
                 else:
                     dps = info.get('dp_state') or {}
                     val = dps.get(dp_idx)
@@ -222,7 +211,7 @@ def switch_toggle(row_id: int) -> dict:
     if provider == 'kasa':
         current = (kasa._kasa_devices.get(ext_id) or {}).get('on')
     elif provider == 'pool':
-        field = POOL_EXT_TO_FIELD.get(ext_id)
+        field = pool_field_for(ext_id)
         current = pool._pool.get(field) if field else None
     elif provider == 'tuya':
         dev_id, dp_idx = tuya._parse_tuya_ext_id(ext_id)
