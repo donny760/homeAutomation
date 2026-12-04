@@ -292,9 +292,6 @@ function TemperatureTile() {
           const label = sw.name.replace(/^Nest Thermostat\s*/i, '');
           newRows.push({ label, temp_f: sw.detail?.ambient_f ?? null, humidity: sw.detail?.humidity ?? null });
         }
-        if (sw.kind === 'sensor' && sw.reachable) {
-          newRows.push({ label: 'Attic', temp_f: sw.detail?.temp_f ?? null, humidity: sw.detail?.humidity ?? null });
-        }
       }
       setRows(newRows);
     } catch (e) {
