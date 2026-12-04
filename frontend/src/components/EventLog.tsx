@@ -51,6 +51,7 @@ const FILTERS: { key: string; label: string; systems?: string }[] = [
   { key: 'nest', label: '\ud83d\udcf7 Cameras', systems: 'nest' },
   { key: 'sdge', label: '\ud83d\udcb2 SDG&E', systems: 'rates,holidays' },
   { key: 'network', label: '🌐 Network', systems: 'wan,network' },
+  { key: 'weather', label: '🌤️ Weather', systems: 'weather,solar' },
   { key: 'errors', label: 'Errors' },
 ];
 

@@ -738,7 +738,9 @@ body {
   font-size: 0.82rem;
   color: var(--dim);
 }
-.settings-interval label { flex-shrink: 0; min-width: 100px; }
+/* Labels may shrink (and wrap) down to 100px so a long label like
+   "WAN failover check (0 = off)" doesn't push its input past the card edge. */
+.settings-interval label { flex-shrink: 1; min-width: 100px; }
 .settings-interval input {
   width: 70px;
   background: var(--bg);

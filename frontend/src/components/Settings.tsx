@@ -87,25 +87,14 @@ function isMultilineKey(key: string): boolean {
   return key === 'network_aps';
 }
 
-function SecretAwareTextarea({ iv, value }: {
+// No blur/reveal: the server already masks the AP passwords inside
+// network_aps (lib/settings.py mask_settings), so the JSON is safe to show.
+function JsonTextarea({ iv, value }: {
   iv: ConnectorInterval; value: string;
 }) {
-  // Hidden by default since multiline secrets (network_aps JSON contains
-  // AP passwords inline) shouldn't render in plaintext when the page loads.
-  const [reveal, setReveal] = useState(false);
   return (
     <div className="settings-interval text-row">
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-        <label>{iv.label}</label>
-        <button
-          type="button"
-          className="settings-secret-toggle"
-          onClick={() => setReveal((r) => !r)}
-          title={reveal ? 'Hide' : 'Show'}
-        >
-          {reveal ? 'Hide' : 'Show'}
-        </button>
-      </div>
+      <label>{iv.label}</label>
       <textarea
         data-key={iv.key}
         data-storage-unit={iv.unit}
@@ -113,12 +102,6 @@ function SecretAwareTextarea({ iv, value }: {
         rows={4}
         autoComplete="off"
         spellCheck={false}
-        style={{
-          // CSS blur masks the rendered text without changing the underlying
-          // value, so saves still send the real content.
-          filter: reveal ? undefined : 'blur(5px)',
-          transition: 'filter 0.15s',
-        }}
       />
     </div>
   );
@@ -309,7 +292,7 @@ export default function Settings({ isActive }: SettingsProps) {
                 if (iv.unit === 'url' || iv.unit === 'text' || iv.unit === 'password') {
                   if (isMultilineKey(iv.key)) {
                     return (
-                      <SecretAwareTextarea
+                      <JsonTextarea
                         key={iv.key}
                         iv={iv}
                         value={settings[iv.key] || ''}
